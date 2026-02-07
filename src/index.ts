@@ -2,12 +2,7 @@ import { exec, execSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 
-import makeWASocket, {
-  DisconnectReason,
-  WASocket,
-  makeCacheableSignalKeyStore,
-  useMultiFileAuthState,
-} from '@whiskeysockets/baileys';
+import { Bot, Context } from 'grammy';
 import { CronExpressionParser } from 'cron-parser';
 
 import {
@@ -56,45 +51,30 @@ import { logger } from './logger.js';
 
 const GROUP_SYNC_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24 hours
 
-let sock: WASocket;
+let bot: Bot;
 let lastTimestamp = '';
 let sessions: Record<string, string> = {};
 let registeredGroups: Record<string, RegisteredGroup> = {};
 let lastAgentTimestamp: Record<string, string> = {};
-// LID to phone number mapping (WhatsApp now sends LID JIDs for self-chats)
-let lidToPhoneMap: Record<string, string> = {};
-// Guards to prevent duplicate loops on WhatsApp reconnect
+// Guards to prevent duplicate loops on reconnect
 let messageLoopRunning = false;
 let ipcWatcherRunning = false;
 let groupSyncTimerStarted = false;
 
 const queue = new GroupQueue();
 
-/**
- * Translate a JID from LID format to phone format if we have a mapping.
- * Returns the original JID if no mapping exists.
- */
-function translateJid(jid: string): string {
-  if (!jid.endsWith('@lid')) return jid;
-  const lidUser = jid.split('@')[0].split(':')[0];
-  const phoneJid = lidToPhoneMap[lidUser];
-  if (phoneJid) {
-    logger.debug({ lidJid: jid, phoneJid }, 'Translated LID to phone JID');
-    return phoneJid;
-  }
-  return jid;
-}
-
-async function setTyping(jid: string, isTyping: boolean): Promise<void> {
+async function setTyping(chatId: string, isTyping: boolean): Promise<void> {
   try {
-    await sock.sendPresenceUpdate(isTyping ? 'composing' : 'paused', jid);
+    if (isTyping) {
+      await bot.api.sendChatAction(chatId, 'typing');
+    }
   } catch (err) {
-    logger.debug({ jid, err }, 'Failed to update typing status');
+    logger.debug({ chatId, err }, 'Failed to update typing status');
   }
 }
 
 function loadState(): void {
-  // Load from SQLite (migration from JSON happens in initDatabase)
+  // Load from SQLite
   lastTimestamp = getRouterState('last_timestamp') || '';
   const agentTs = getRouterState('last_agent_timestamp');
   try {
@@ -119,23 +99,23 @@ function saveState(): void {
   );
 }
 
-function registerGroup(jid: string, group: RegisteredGroup): void {
-  registeredGroups[jid] = group;
-  setRegisteredGroup(jid, group);
+function registerGroup(chatId: string, group: RegisteredGroup): void {
+  registeredGroups[chatId] = group;
+  setRegisteredGroup(chatId, group);
 
   // Create group folder
   const groupDir = path.join(DATA_DIR, '..', 'groups', group.folder);
   fs.mkdirSync(path.join(groupDir, 'logs'), { recursive: true });
 
   logger.info(
-    { jid, name: group.name, folder: group.folder },
+    { chatId, name: group.name, folder: group.folder },
     'Group registered',
   );
 }
 
 /**
- * Sync group metadata from WhatsApp.
- * Fetches all participating groups and stores their names in the database.
+ * Sync group metadata from Telegram.
+ * Fetches chat info and stores names in the database.
  * Called on startup, daily, and on-demand via IPC.
  */
 async function syncGroupMetadata(force = false): Promise<void> {
@@ -153,14 +133,22 @@ async function syncGroupMetadata(force = false): Promise<void> {
   }
 
   try {
-    logger.info('Syncing group metadata from WhatsApp...');
-    const groups = await sock.groupFetchAllParticipating();
+    logger.info('Syncing group metadata from Telegram...');
 
     let count = 0;
-    for (const [jid, metadata] of Object.entries(groups)) {
-      if (metadata.subject) {
-        updateChatName(jid, metadata.subject);
-        count++;
+    for (const chatId of Object.keys(registeredGroups)) {
+      try {
+        const chat = await bot.api.getChat(chatId);
+        if ('title' in chat && chat.title) {
+          updateChatName(chatId, chat.title);
+          count++;
+        } else if ('first_name' in chat) {
+          const name = [chat.first_name, chat.last_name].filter(Boolean).join(' ');
+          updateChatName(chatId, name || 'Private Chat');
+          count++;
+        }
+      } catch (err) {
+        logger.warn({ chatId, err }, 'Failed to fetch chat info');
       }
     }
 
@@ -177,15 +165,15 @@ async function syncGroupMetadata(force = false): Promise<void> {
  */
 function getAvailableGroups(): AvailableGroup[] {
   const chats = getAllChats();
-  const registeredJids = new Set(Object.keys(registeredGroups));
+  const registeredChatIds = new Set(Object.keys(registeredGroups));
 
   return chats
-    .filter((c) => c.jid !== '__group_sync__' && c.jid.endsWith('@g.us'))
+    .filter((c) => c.jid !== '__group_sync__')
     .map((c) => ({
       jid: c.jid,
       name: c.name,
       lastActivity: c.last_message_time,
-      isRegistered: registeredJids.has(c.jid),
+      isRegistered: registeredChatIds.has(c.jid),
     }));
 }
 
@@ -193,16 +181,16 @@ function getAvailableGroups(): AvailableGroup[] {
  * Process all pending messages for a group.
  * Called by the GroupQueue when it's this group's turn.
  */
-async function processGroupMessages(chatJid: string): Promise<boolean> {
-  const group = registeredGroups[chatJid];
+async function processGroupMessages(chatId: string): Promise<boolean> {
+  const group = registeredGroups[chatId];
   if (!group) return true;
 
   const isMainGroup = group.folder === MAIN_GROUP_FOLDER;
 
   // Get all messages since last agent interaction
-  const sinceTimestamp = lastAgentTimestamp[chatJid] || '';
+  const sinceTimestamp = lastAgentTimestamp[chatId] || '';
   const missedMessages = getMessagesSince(
-    chatJid,
+    chatId,
     sinceTimestamp,
     ASSISTANT_NAME,
   );
@@ -233,9 +221,9 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
     'Processing messages',
   );
 
-  await setTyping(chatJid, true);
-  const response = await runAgent(group, prompt, chatJid);
-  await setTyping(chatJid, false);
+  await setTyping(chatId, true);
+  const response = await runAgent(group, prompt, chatId);
+  await setTyping(chatId, false);
 
   if (response === 'error') {
     // Container or agent error — signal failure so queue can retry with backoff
@@ -243,12 +231,12 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
   }
 
   // Agent processed messages successfully (whether it responded or stayed silent)
-  lastAgentTimestamp[chatJid] =
+  lastAgentTimestamp[chatId] =
     missedMessages[missedMessages.length - 1].timestamp;
   saveState();
 
   if (response.outputType === 'message' && response.userMessage) {
-    await sendMessage(chatJid, `${ASSISTANT_NAME}: ${response.userMessage}`);
+    await sendMessage(chatId, `${ASSISTANT_NAME}: ${response.userMessage}`);
   }
 
   if (response.internalLog) {
@@ -264,7 +252,7 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
 async function runAgent(
   group: RegisteredGroup,
   prompt: string,
-  chatJid: string,
+  chatId: string,
 ): Promise<AgentResponse | 'error'> {
   const isMain = group.folder === MAIN_GROUP_FOLDER;
   const sessionId = sessions[group.folder];
@@ -301,10 +289,10 @@ async function runAgent(
         prompt,
         sessionId,
         groupFolder: group.folder,
-        chatJid,
+        chatJid: chatId,
         isMain,
       },
-      (proc, containerName) => queue.registerProcess(chatJid, proc, containerName),
+      (proc, containerName) => queue.registerProcess(chatId, proc, containerName),
     );
 
     if (output.newSessionId) {
@@ -327,12 +315,12 @@ async function runAgent(
   }
 }
 
-async function sendMessage(jid: string, text: string): Promise<void> {
+async function sendMessage(chatId: string, text: string): Promise<void> {
   try {
-    await sock.sendMessage(jid, { text });
-    logger.info({ jid, length: text.length }, 'Message sent');
+    await bot.api.sendMessage(chatId, text);
+    logger.info({ chatId, length: text.length }, 'Message sent');
   } catch (err) {
-    logger.error({ jid, err }, 'Failed to send message');
+    logger.error({ chatId, err }, 'Failed to send message');
   }
 }
 
@@ -387,12 +375,12 @@ function startIpcWatcher(): void {
                     `${ASSISTANT_NAME}: ${data.text}`,
                   );
                   logger.info(
-                    { chatJid: data.chatJid, sourceGroup },
+                    { chatId: data.chatJid, sourceGroup },
                     'IPC message sent',
                   );
                 } else {
                   logger.warn(
-                    { chatJid: data.chatJid, sourceGroup },
+                    { chatId: data.chatJid, sourceGroup },
                     'Unauthorized IPC message attempt blocked',
                   );
                 }
@@ -487,13 +475,13 @@ async function processTaskIpc(
         data.schedule_value &&
         data.targetJid
       ) {
-        // Resolve the target group from JID
-        const targetJid = data.targetJid as string;
-        const targetGroupEntry = registeredGroups[targetJid];
+        // Resolve the target group from chat ID
+        const targetChatId = data.targetJid as string;
+        const targetGroupEntry = registeredGroups[targetChatId];
 
         if (!targetGroupEntry) {
           logger.warn(
-            { targetJid },
+            { targetChatId },
             'Cannot schedule task: target group not registered',
           );
           break;
@@ -556,7 +544,7 @@ async function processTaskIpc(
         createTask({
           id: taskId,
           group_folder: targetFolder,
-          chat_jid: targetJid,
+          chat_jid: targetChatId,
           prompt: data.prompt,
           schedule_type: scheduleType,
           schedule_value: data.schedule_value,
@@ -680,64 +668,73 @@ async function processTaskIpc(
   }
 }
 
-async function connectWhatsApp(): Promise<void> {
-  const authDir = path.join(STORE_DIR, 'auth');
-  fs.mkdirSync(authDir, { recursive: true });
+async function connectTelegram(): Promise<void> {
+  const tokenFile = path.join(STORE_DIR, 'telegram-token.txt');
 
-  const { state, saveCreds } = await useMultiFileAuthState(authDir);
+  if (!fs.existsSync(tokenFile)) {
+    const msg = 'Telegram bot token required. Run /setup in Claude Code.';
+    logger.error(msg);
+    exec(
+      `osascript -e 'display notification "${msg}" with title "NanoClaw" sound name "Basso"'`,
+    );
+    setTimeout(() => process.exit(1), 1000);
+    return;
+  }
 
-  sock = makeWASocket({
-    auth: {
-      creds: state.creds,
-      keys: makeCacheableSignalKeyStore(state.keys, logger),
-    },
-    printQRInTerminal: false,
-    logger,
-    browser: ['NanoClaw', 'Chrome', '1.0.0'],
+  const token = fs.readFileSync(tokenFile, 'utf-8').trim();
+  bot = new Bot(token);
+
+  // Handle incoming messages
+  bot.on('message:text', async (ctx) => {
+    const chatId = ctx.chat.id.toString();
+    const timestamp = new Date(ctx.message.date * 1000).toISOString();
+    const from = ctx.from;
+    const senderName = [from.first_name, from.last_name].filter(Boolean).join(' ') || from.username || 'User';
+    const content = ctx.message.text;
+
+    // Always store chat metadata for group discovery
+    storeChatMetadata(chatId, timestamp);
+
+    // Only store full message content for registered groups
+    if (registeredGroups[chatId]) {
+      // Store message in a WhatsApp-compatible format
+      const messageId = ctx.message.message_id.toString();
+      const sender = ctx.from.id.toString();
+      const fromMe = ctx.from.is_bot || false;
+
+      // Create a simple message object for storage
+      const msg = {
+        key: {
+          remoteJid: chatId,
+          fromMe,
+          id: messageId,
+        },
+        messageTimestamp: ctx.message.date,
+        pushName: senderName,
+        message: {
+          conversation: content,
+        },
+      };
+
+      storeMessage(msg as any, chatId, fromMe, senderName);
+    }
   });
 
-  sock.ev.on('connection.update', (update) => {
-    const { connection, lastDisconnect, qr } = update;
+  // Handle errors
+  bot.catch((err) => {
+    logger.error({ err }, 'Telegram bot error');
+  });
 
-    if (qr) {
-      const msg =
-        'WhatsApp authentication required. Run /setup in Claude Code.';
-      logger.error(msg);
-      exec(
-        `osascript -e 'display notification "${msg}" with title "NanoClaw" sound name "Basso"'`,
-      );
-      setTimeout(() => process.exit(1), 1000);
-    }
-
-    if (connection === 'close') {
-      const reason = (lastDisconnect?.error as any)?.output?.statusCode;
-      const shouldReconnect = reason !== DisconnectReason.loggedOut;
-      logger.info({ reason, shouldReconnect }, 'Connection closed');
-
-      if (shouldReconnect) {
-        logger.info('Reconnecting...');
-        connectWhatsApp();
-      } else {
-        logger.info('Logged out. Run /setup to re-authenticate.');
-        process.exit(0);
-      }
-    } else if (connection === 'open') {
-      logger.info('Connected to WhatsApp');
-
-      // Build LID to phone mapping from auth state for self-chat translation
-      if (sock.user) {
-        const phoneUser = sock.user.id.split(':')[0];
-        const lidUser = sock.user.lid?.split(':')[0];
-        if (lidUser && phoneUser) {
-          lidToPhoneMap[lidUser] = `${phoneUser}@s.whatsapp.net`;
-          logger.debug({ lidUser, phoneUser }, 'LID to phone mapping set');
-        }
-      }
+  // Start the bot
+  await bot.start({
+    onStart: () => {
+      logger.info('Connected to Telegram');
 
       // Sync group metadata on startup (respects 24h cache)
       syncGroupMetadata().catch((err) =>
         logger.error({ err }, 'Initial group sync failed'),
       );
+
       // Set up daily sync timer (only once)
       if (!groupSyncTimerStarted) {
         groupSyncTimerStarted = true;
@@ -747,48 +744,19 @@ async function connectWhatsApp(): Promise<void> {
           );
         }, GROUP_SYNC_INTERVAL_MS);
       }
+
       startSchedulerLoop({
         sendMessage,
         registeredGroups: () => registeredGroups,
         getSessions: () => sessions,
         queue,
-        onProcess: (groupJid, proc, containerName) => queue.registerProcess(groupJid, proc, containerName),
+        onProcess: (groupId, proc, containerName) => queue.registerProcess(groupId, proc, containerName),
       });
       startIpcWatcher();
       queue.setProcessMessagesFn(processGroupMessages);
       recoverPendingMessages();
       startMessageLoop();
-    }
-  });
-
-  sock.ev.on('creds.update', saveCreds);
-
-  sock.ev.on('messages.upsert', ({ messages }) => {
-    for (const msg of messages) {
-      if (!msg.message) continue;
-      const rawJid = msg.key.remoteJid;
-      if (!rawJid || rawJid === 'status@broadcast') continue;
-
-      // Translate LID JID to phone JID if applicable
-      const chatJid = translateJid(rawJid);
-
-      const timestamp = new Date(
-        Number(msg.messageTimestamp) * 1000,
-      ).toISOString();
-
-      // Always store chat metadata for group discovery
-      storeChatMetadata(chatJid, timestamp);
-
-      // Only store full message content for registered groups
-      if (registeredGroups[chatJid]) {
-        storeMessage(
-          msg,
-          chatJid,
-          msg.key.fromMe || false,
-          msg.pushName || undefined,
-        );
-      }
-    }
+    },
   });
 }
 
@@ -803,9 +771,9 @@ async function startMessageLoop(): Promise<void> {
 
   while (true) {
     try {
-      const jids = Object.keys(registeredGroups);
+      const chatIds = Object.keys(registeredGroups);
       const { messages, newTimestamp } = getNewMessages(
-        jids,
+        chatIds,
         lastTimestamp,
         ASSISTANT_NAME,
       );
@@ -823,8 +791,8 @@ async function startMessageLoop(): Promise<void> {
           groupsWithMessages.add(msg.chat_jid);
         }
 
-        for (const chatJid of groupsWithMessages) {
-          queue.enqueueMessageCheck(chatJid);
+        for (const chatId of groupsWithMessages) {
+          queue.enqueueMessageCheck(chatId);
         }
       }
     } catch (err) {
@@ -839,15 +807,15 @@ async function startMessageLoop(): Promise<void> {
  * Handles crash between advancing lastTimestamp and processing messages.
  */
 function recoverPendingMessages(): void {
-  for (const [chatJid, group] of Object.entries(registeredGroups)) {
-    const sinceTimestamp = lastAgentTimestamp[chatJid] || '';
-    const pending = getMessagesSince(chatJid, sinceTimestamp, ASSISTANT_NAME);
+  for (const [chatId, group] of Object.entries(registeredGroups)) {
+    const sinceTimestamp = lastAgentTimestamp[chatId] || '';
+    const pending = getMessagesSince(chatId, sinceTimestamp, ASSISTANT_NAME);
     if (pending.length > 0) {
       logger.info(
         { group: group.name, pendingCount: pending.length },
         'Recovery: found unprocessed messages',
       );
-      queue.enqueueMessageCheck(chatJid);
+      queue.enqueueMessageCheck(chatId);
     }
   }
 }
@@ -920,12 +888,13 @@ async function main(): Promise<void> {
   const shutdown = async (signal: string) => {
     logger.info({ signal }, 'Shutdown signal received');
     await queue.shutdown(10000);
+    await bot.stop();
     process.exit(0);
   };
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('SIGINT', () => shutdown('SIGINT'));
 
-  await connectWhatsApp();
+  await connectTelegram();
 }
 
 main().catch((err) => {

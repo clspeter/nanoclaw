@@ -2,7 +2,23 @@ import Database from 'better-sqlite3';
 import fs from 'fs';
 import path from 'path';
 
-import { proto } from '@whiskeysockets/baileys';
+// Generic message interface for cross-platform support
+interface GenericMessage {
+  key: {
+    remoteJid?: string;
+    fromMe: boolean;
+    id?: string;
+    participant?: string;
+  };
+  messageTimestamp?: number;
+  pushName?: string;
+  message?: {
+    conversation?: string;
+    extendedTextMessage?: { text?: string };
+    imageMessage?: { caption?: string };
+    videoMessage?: { caption?: string };
+  };
+}
 
 import { DATA_DIR, STORE_DIR } from './config.js';
 import { NewMessage, RegisteredGroup, ScheduledTask, TaskRunLog } from './types.js';
@@ -204,7 +220,7 @@ export function setLastGroupSync(): void {
  * Only call this for registered groups where message history is needed.
  */
 export function storeMessage(
-  msg: proto.IWebMessageInfo,
+  msg: GenericMessage,
   chatJid: string,
   isFromMe: boolean,
   pushName?: string,
